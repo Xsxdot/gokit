@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -360,7 +361,9 @@ func (s *AliyunService) getPreviewURL(
 		oss.PresignExpires(expire),
 	)
 	if err != nil {
-		return "", s.err.New("生成预签名预览URL失败", err).WithTraceID(ctx).ToLog(operationLog.Entry)
+		// Presign 属于外部边界，原始错误可能携带 endpoint、query 或凭据；只记录类型并返回固定安全 cause。
+		operationLog.GetLogger().Errorf("OSS预签名URL生成失败 error_type=%T reason=presign_failed", err)
+		return "", s.err.New("生成预签名预览URL失败", errors.New("oss presign failed")).WithTraceID(ctx)
 	}
 
 	// 签名 URL 的 query 包含凭据，成功日志只记录脱敏 key 和 endpoint 范围。

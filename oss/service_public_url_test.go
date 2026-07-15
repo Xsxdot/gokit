@@ -11,13 +11,44 @@ package oss
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
+	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
+	"github.com/sirupsen/logrus"
 	"github.com/xsxdot/gokit/config"
+	"github.com/xsxdot/gokit/logger"
 )
+
+type publicPresignLogHook struct {
+	mu      sync.Mutex
+	entries []string
+}
+
+// Levels 返回测试需要捕获的全部日志级别。
+func (h *publicPresignLogHook) Levels() []logrus.Level {
+	return logrus.AllLevels
+}
+
+// Fire 保存日志消息和结构化字段，供敏感信息断言使用。
+func (h *publicPresignLogHook) Fire(entry *logrus.Entry) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.entries = append(h.entries, fmt.Sprintf("%s %v", entry.Message, entry.Data))
+	return nil
+}
+
+func (h *publicPresignLogHook) joinedEntries() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return strings.Join(h.entries, "\n")
+}
 
 func TestAliyunServiceGetPublicPreviewUrlUsesPublicEndpointWhenInternalDownloadEnabled(t *testing.T) {
 	service, err := NewAliyunService(&config.OssConfig{
@@ -101,5 +132,38 @@ func TestAliyunServiceGetPreviewUrlKeepsInternalEndpointSemantics(t *testing.T) 
 	}
 	if parsedURL.Hostname() != "media-bucket.oss-cn-hangzhou-internal.aliyuncs.com" {
 		t.Fatalf("GetPreviewUrl() hostname = %q, want internal endpoint", parsedURL.Hostname())
+	}
+}
+
+func TestAliyunServiceGetPublicPreviewUrlRedactsPresignFailure(t *testing.T) {
+	hook := &publicPresignLogHook{}
+	logger.GetLogger().AddHook(hook)
+	const sensitiveCause = "credential failure token=plain-token apiKey=plain-api-key"
+
+	service, err := NewAliyunService(&config.OssConfig{
+		AccessKeyID:     "test-access-key",
+		AccessKeySecret: "test-access-secret",
+		Bucket:          "media-bucket",
+		Region:          "cn-hangzhou",
+	})
+	if err != nil {
+		t.Fatalf("NewAliyunService() error = %v", err)
+	}
+	failingClient := oss.NewClient(oss.LoadDefaultConfig().
+		WithRegion("cn-hangzhou").
+		WithCredentialsProvider(credentials.CredentialsProviderFunc(func(context.Context) (credentials.Credentials, error) {
+			return credentials.Credentials{}, errors.New(sensitiveCause)
+		})))
+
+	_, err = service.getPreviewURL(context.Background(), "outputs/example.png", nil, time.Hour, failingClient, "public")
+	if err == nil {
+		t.Fatal("getPreviewURL() error = nil, want presign failure")
+	}
+	if strings.Contains(err.Error(), "plain-token") || strings.Contains(err.Error(), "plain-api-key") {
+		t.Fatalf("returned error leaked credentials: %v", err)
+	}
+	logs := hook.joinedEntries()
+	if strings.Contains(logs, "plain-token") || strings.Contains(logs, "plain-api-key") {
+		t.Fatalf("logs leaked credentials:\n%s", logs)
 	}
 }
