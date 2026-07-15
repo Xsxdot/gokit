@@ -135,6 +135,24 @@ func TestAliyunServiceGetPreviewUrlKeepsInternalEndpointSemantics(t *testing.T) 
 	}
 }
 
+func TestAliyunServiceOriginDataClientBypassesCustomDomain(t *testing.T) {
+	service, err := NewAliyunService(&config.OssConfig{
+		AccessKeyID: "test-access-key", AccessKeySecret: "test-access-secret",
+		Bucket: "media-bucket", Region: "cn-hangzhou", Domain: "https://cdn.example.com",
+	})
+	if err != nil {
+		t.Fatalf("NewAliyunService() error = %v", err)
+	}
+	if got := service.originDataClient(); got != service.downloadClient || got == service.client {
+		t.Fatal("originDataClient() must use the public OSS origin instead of the custom-domain client")
+	}
+
+	service.config.UseInternalDownload = true
+	if got := service.originDataClient(); got != service.internalClient {
+		t.Fatal("originDataClient() must use the internal OSS origin when internal download is enabled")
+	}
+}
+
 func TestAliyunServiceGetPublicPreviewUrlRedactsPresignFailure(t *testing.T) {
 	hook := &publicPresignLogHook{}
 	logger.GetLogger().AddHook(hook)

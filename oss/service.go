@@ -171,6 +171,17 @@ func (s *AliyunService) downloadDataClient(objectKey string) *oss.Client {
 	return s.dataClient()
 }
 
+// originDataClient 选择不经过自定义 CDN 域名的 OSS 源站客户端。
+//
+// 内网下载启用时继续使用内网源站；否则使用标准公网 OSS endpoint。
+// 该选择只服务于写后校验等强一致存储操作，不改变现有公开访问地址。
+func (s *AliyunService) originDataClient() *oss.Client {
+	if s.config.UseInternalDownload {
+		return s.internalClient
+	}
+	return s.downloadClient
+}
+
 // GetUploadToken 获取上传令牌
 func (s *AliyunService) GetUploadToken(ctx context.Context, policy *UploadPolicy) (interface{}, error) {
 	// s.log.WithTrace(ctx).WithField("policy", policy).Info("获取阿里云上传令牌")
@@ -502,6 +513,25 @@ func (s *AliyunService) GetDownloadUrl(ctx context.Context, objectKey string, na
 
 // DownloadFile 直接下载文件内容
 func (s *AliyunService) DownloadFile(ctx context.Context, objectKey string) (io.ReadCloser, error) {
+	return s.downloadFileWithClient(ctx, objectKey, s.downloadDataClient(objectKey), "直接下载阿里云文件失败")
+}
+
+// DownloadFileFromOrigin 从 OSS 源站直接读取对象，绕过可能缓存 404 的自定义 CDN 域名。
+//
+// 参数：
+//   - ctx: 请求上下文，用于超时、取消和 trace
+//   - objectKey: Bucket 内对象 key
+//
+// 返回：
+//   - 对象读取流，调用方负责关闭
+//   - OSS 源站读取错误
+//
+// 注意：该方法用于写后校验等存储一致性边界，不用于生成公开访问 URL。
+func (s *AliyunService) DownloadFileFromOrigin(ctx context.Context, objectKey string) (io.ReadCloser, error) {
+	return s.downloadFileWithClient(ctx, objectKey, s.originDataClient(), "从 OSS 源站下载文件失败")
+}
+
+func (s *AliyunService) downloadFileWithClient(ctx context.Context, objectKey string, client *oss.Client, errorMessage string) (io.ReadCloser, error) {
 	// s.log.WithTrace(ctx).WithField("objectKey", objectKey).Info("直接下载阿里云文件")
 
 	// 保证objectKey不以"/"开头
@@ -513,11 +543,9 @@ func (s *AliyunService) DownloadFile(ctx context.Context, objectKey string) (io.
 		Key:    oss.Ptr(objectKey),
 	}
 
-	// 根据文件类型和内网配置选择合适的客户端
-	client := s.downloadDataClient(objectKey)
 	result, err := client.GetObject(ctx, request)
 	if err != nil {
-		return nil, s.err.New("直接下载阿里云文件失败", err).WithTraceID(ctx).ToLog(s.log.Entry)
+		return nil, s.err.New(errorMessage, err).WithTraceID(ctx).ToLog(s.log.Entry)
 	}
 
 	s.log.WithTrace(ctx).Info("成功下载阿里云文件")
@@ -576,6 +604,24 @@ func (s *AliyunService) ValidCallback(ctx context.Context, r *fiber.Ctx) bool {
 
 // UploadFile 上传文件
 func (s *AliyunService) UploadFile(ctx context.Context, objectKey string, reader io.Reader) error {
+	return s.uploadFileWithClient(ctx, objectKey, reader, s.dataClient(), "上传文件到阿里云OSS失败")
+}
+
+// UploadFileToOrigin 把对象流直接写入 OSS 源站，绕过自定义 CDN 域名。
+//
+// 参数：
+//   - ctx: 请求上下文，用于超时、取消和 trace
+//   - objectKey: Bucket 内对象 key
+//   - reader: 待上传的流；方法会在返回前消费完整内容或返回错误
+//
+// 返回：OSS 源站写入错误。
+//
+// 注意：调用方仍需在成功后通过源站读取验证对象内容，不能只以 PutObject 成功作为完整接管边界。
+func (s *AliyunService) UploadFileToOrigin(ctx context.Context, objectKey string, reader io.Reader) error {
+	return s.uploadFileWithClient(ctx, objectKey, reader, s.originDataClient(), "向 OSS 源站上传文件失败")
+}
+
+func (s *AliyunService) uploadFileWithClient(ctx context.Context, objectKey string, reader io.Reader, client *oss.Client, errorMessage string) error {
 	// s.log.WithTrace(ctx).WithField("objectKey", objectKey).Info("上传文件到阿里云OSS")
 
 	objectKey = s.ValidAndProcessOssKey(objectKey)
@@ -588,9 +634,9 @@ func (s *AliyunService) UploadFile(ctx context.Context, objectKey string, reader
 	}
 
 	// 执行上传请求
-	_, err := s.dataClient().PutObject(ctx, request)
+	_, err := client.PutObject(ctx, request)
 	if err != nil {
-		return s.err.New("上传文件到阿里云OSS失败", err).WithTraceID(ctx).ToLog(s.log.Entry)
+		return s.err.New(errorMessage, err).WithTraceID(ctx).ToLog(s.log.Entry)
 	}
 
 	return nil
