@@ -148,6 +148,17 @@ func (s *AliyunService) presignClient(objectKey string) *oss.Client {
 	return s.client
 }
 
+// publicPresignClient 显式选择用于公开交付的公网客户端。
+//
+// 内部下载配置只用于服务间素材读取，不能影响返回给外部调用方的地址。
+// 视频继续绕过自定义域名，与现有非内网预签名行为保持一致。
+func (s *AliyunService) publicPresignClient(objectKey string) *oss.Client {
+	if isVideoObjectKey(objectKey) {
+		return s.downloadClient
+	}
+	return s.client
+}
+
 // downloadDataClient 根据对象类型和内网配置选择用于直接下载的客户端
 func (s *AliyunService) downloadDataClient(objectKey string) *oss.Client {
 	isVideo := isVideoObjectKey(objectKey)
@@ -259,12 +270,64 @@ func (s *AliyunService) GetUploadToken(ctx context.Context, policy *UploadPolicy
 	return policyToken, nil
 }
 
-// GetPreviewUrl 获取预览URL（支持图片处理参数以节省流量）
-// objectKey: 对象键值
-// opts: 图片处理选项（可选），如果为nil则返回原图
-// expire: URL过期时间
+// GetPreviewUrl 获取预览URL（支持图片处理参数以节省流量）。
+//
+// 参数：
+//   - ctx: 上下文，用于透传链路追踪和取消信号
+//   - objectKey: OSS 对象键值
+//   - opts: 图片处理选项；为 nil 时返回原文件
+//   - expire: URL 有效期；非正数时使用最小默认值
+//
+// 返回：
+//   - 按当前内部下载配置选择 endpoint 的预签名 URL
+//   - 签名失败时返回错误
+//
+// 注意：该方法保留内部素材读取语义。需要向公网调用方交付地址时，
+// 必须使用 GetPublicPreviewUrl，避免内网 endpoint 泄漏到公开契约。
 func (s *AliyunService) GetPreviewUrl(ctx context.Context, objectKey string, opts *ImageProcessOptions, expire time.Duration) (string, error) {
-	// s.log.WithTrace(ctx).WithField("objectKey", objectKey).WithField("opts", opts).Debug("获取阿里云文件预览URL")
+	return s.getPreviewURL(ctx, objectKey, opts, expire, s.presignClient(objectKey), "configured")
+}
+
+// GetPublicPreviewUrl 生成用于外部交付的公网预签名 URL。
+//
+// 参数：
+//   - ctx: 上下文，用于透传链路追踪和取消信号
+//   - objectKey: OSS 对象键值
+//   - opts: 图片处理选项；为 nil 时返回原文件
+//   - expire: URL 有效期；非正数时使用最小默认值
+//
+// 返回：
+//   - 不受 UseInternalDownload 影响的公网预签名 URL
+//   - 签名失败时返回错误
+//
+// 注意：返回值包含访问签名，调用方不得将完整 URL 或 query 写入日志。
+func (s *AliyunService) GetPublicPreviewUrl(ctx context.Context, objectKey string, opts *ImageProcessOptions, expire time.Duration) (string, error) {
+	objectKey = s.ValidAndProcessOssKey(objectKey)
+	objectKeyHash := hashObjectKey(objectKey)
+	operationLog := s.log.WithTrace(ctx).
+		WithField("object_key_hash", objectKeyHash).
+		WithField("expire_seconds", expireSeconds(expire))
+	operationLog.Info("开始生成公网OSS预签名URL")
+
+	publicURL, err := s.getPreviewURL(ctx, objectKey, opts, expire, s.publicPresignClient(objectKey), "public")
+	if err != nil {
+		return "", err
+	}
+
+	operationLog.Info("成功生成公网OSS预签名URL")
+	return publicURL, nil
+}
+
+// getPreviewURL 复用预览请求与签名流程，并由调用方显式提供 endpoint 客户端。
+// endpointScope 仅用于可观测性，不参与 endpoint 选择，防止公网和内部语义再次耦合。
+func (s *AliyunService) getPreviewURL(
+	ctx context.Context,
+	objectKey string,
+	opts *ImageProcessOptions,
+	expire time.Duration,
+	client *oss.Client,
+	endpointScope string,
+) (string, error) {
 
 	// 保证objectKey不以"/"开头
 	objectKey = s.ValidAndProcessOssKey(objectKey)
@@ -288,17 +351,35 @@ func (s *AliyunService) GetPreviewUrl(ctx context.Context, objectKey string, opt
 		}
 	}
 
-	// 根据文件类型和内网配置选择合适的客户端
-	client := s.presignClient(objectKey)
+	operationLog := s.log.WithTrace(ctx).
+		WithField("object_key_hash", hashObjectKey(objectKey)).
+		WithField("expire_seconds", expireSeconds(expire)).
+		WithField("endpoint_scope", endpointScope)
+	operationLog.Debug("调用OSS生成预签名URL")
 	result, err := client.Presign(ctx, request,
 		oss.PresignExpires(expire),
 	)
 	if err != nil {
-		return "", s.err.New("生成预签名预览URL失败", err).WithTraceID(ctx).ToLog(s.log.Entry)
+		return "", s.err.New("生成预签名预览URL失败", err).WithTraceID(ctx).ToLog(operationLog.Entry)
 	}
 
-	s.log.WithTrace(ctx).WithField("previewUrl", result.URL).Debug("成功生成预览URL")
+	// 签名 URL 的 query 包含凭据，成功日志只记录脱敏 key 和 endpoint 范围。
+	operationLog.Debug("OSS预签名URL生成完成")
 	return result.URL, nil
+}
+
+// hashObjectKey 对对象 key 生成稳定短摘要，便于关联日志且不暴露完整存储路径。
+func hashObjectKey(objectKey string) string {
+	hash := sha256.Sum256([]byte(objectKey))
+	return hex.EncodeToString(hash[:6])
+}
+
+// expireSeconds 返回实际参与签名的有效期秒数，避免日志误报非正数输入。
+func expireSeconds(expire time.Duration) int64 {
+	if expire <= 0 {
+		expire = 5 * time.Second
+	}
+	return int64(expire / time.Second)
 }
 
 // GetPreviewUrlSimple 获取预览URL的简化版本（只指定宽高）
