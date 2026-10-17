@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	config "github.com/xsxdot/gokit/config"
@@ -33,6 +35,10 @@ type AliyunService struct {
 	log            *logger.Log
 	err            *errorc.ErrorBuilder
 	provider       credentials.CredentialsProvider
+	// pubKeyClient 下载回调验签公钥，带超时且不跟随重定向
+	pubKeyClient *http.Client
+	// pubKeyCache 缓存已校验来源的回调公钥：公钥地址 -> *rsa.PublicKey
+	pubKeyCache sync.Map
 }
 
 type PolicyToken struct {
@@ -111,6 +117,7 @@ func NewAliyunService(cfg *config.OssConfig) (*AliyunService, error) {
 		log:            log,
 		err:            errBuilder,
 		provider:       provider,
+		pubKeyClient:   newPubKeyHTTPClient(),
 	}, nil
 }
 
@@ -477,10 +484,49 @@ func (s *AliyunService) buildImageProcessParam(opts *ImageProcessOptions) string
 	return ""
 }
 
-// GetDownloadUrl 获取下载URL
+// GetDownloadUrl 生成附件下载用的预签名 URL。
+//
+// 参数：
+//   - ctx: 上下文，用于透传链路追踪和取消信号
+//   - objectKey: OSS 对象键值
+//   - name: 浏览器保存时的文件名（原始文件名，不需要调用方编码）；为空时不设置 Content-Disposition
+//   - speedLimit: 单链接限速（bit/s），非正数表示不限速
+//   - expire: URL 有效期；非正数时使用最小默认值
+//
+// 返回：
+//   - 按当前内部下载配置选择 endpoint 的预签名 URL
+//   - 签名失败时返回错误
+//
+// 注意：该方法保留内部下载语义，UseInternalDownload=true 时会签出内网地址。
+// 需要把地址交给浏览器等公网调用方时，必须使用 GetPublicDownloadUrl。
 func (s *AliyunService) GetDownloadUrl(ctx context.Context, objectKey string, name string, speedLimit int64, expire time.Duration) (string, error) {
-	// s.log.WithTrace(ctx).WithField("objectKey", objectKey).Info("获取阿里云文件下载URL")
+	return s.getDownloadURL(ctx, objectKey, name, speedLimit, expire, s.presignClient(objectKey), "configured")
+}
 
+// GetPublicDownloadUrl 生成用于外部交付的公网附件下载预签名 URL。
+//
+// 参数同 GetDownloadUrl。
+//
+// 返回：
+//   - 不受 UseInternalDownload 影响的公网预签名 URL（endpoint 选择与 GetPublicPreviewUrl 一致）
+//   - 签名失败时返回错误
+//
+// 注意：返回值包含访问签名，调用方不得将完整 URL 或 query 写入日志。
+func (s *AliyunService) GetPublicDownloadUrl(ctx context.Context, objectKey string, name string, speedLimit int64, expire time.Duration) (string, error) {
+	return s.getDownloadURL(ctx, objectKey, name, speedLimit, expire, s.publicPresignClient(objectKey), "public")
+}
+
+// getDownloadURL 复用下载请求与签名流程，并由调用方显式提供 endpoint 客户端。
+// endpointScope 仅用于可观测性，不参与 endpoint 选择。
+func (s *AliyunService) getDownloadURL(
+	ctx context.Context,
+	objectKey string,
+	name string,
+	speedLimit int64,
+	expire time.Duration,
+	client *oss.Client,
+	endpointScope string,
+) (string, error) {
 	// 保证objectKey不以"/"开头
 	objectKey = s.ValidAndProcessOssKey(objectKey)
 
@@ -497,18 +543,74 @@ func (s *AliyunService) GetDownloadUrl(ctx context.Context, objectKey string, na
 		request.TrafficLimit = speedLimit
 	}
 	if name != "" {
-		request.ResponseContentDisposition = oss.Ptr(fmt.Sprintf("attachment;filename=%s", name))
+		request.ResponseContentDisposition = oss.Ptr(attachmentDisposition(name))
 	}
 
-	// 根据文件类型和内网配置选择合适的客户端
-	client := s.presignClient(objectKey)
+	operationLog := s.log.WithTrace(ctx).
+		WithField("object_key_hash", hashObjectKey(objectKey)).
+		WithField("expire_seconds", expireSeconds(expire)).
+		WithField("endpoint_scope", endpointScope)
 	result, err := client.Presign(ctx, request,
 		oss.PresignExpires(expire),
 	)
 	if err != nil {
-		return "", s.err.New("生成预签名下载URL失败", err).WithTraceID(ctx).ToLog(s.log.Entry)
+		// Presign 属于外部边界，原始错误可能携带 endpoint、query 或凭据；只记录类型并返回固定安全 cause。
+		operationLog.GetLogger().Errorf("OSS下载预签名URL生成失败 error_type=%T reason=presign_failed", err)
+		return "", s.err.New("生成预签名下载URL失败", errors.New("oss presign failed")).WithTraceID(ctx)
 	}
+	operationLog.Debug("OSS下载预签名URL生成完成")
 	return result.URL, nil
+}
+
+// attachmentDisposition 按 RFC 6266 / RFC 5987 生成附件下载的 Content-Disposition。
+//
+// filename 为 ASCII 兜底名（非 ASCII 及引号、反斜杠、控制字符替换为 "_"），
+// filename* 为 UTF-8 百分号编码的原始文件名，现代浏览器优先采用 filename*。
+func attachmentDisposition(name string) string {
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiFallbackFilename(name), encodeRFC5987(name))
+}
+
+// asciiFallbackFilename 生成可安全放入 quoted-string 的 ASCII 文件名。
+func asciiFallbackFilename(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if r < 0x20 || r >= 0x7f || r == '"' || r == '\\' {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// encodeRFC5987 按 RFC 5987 attr-char 对 UTF-8 字节做百分号编码。
+func encodeRFC5987(value string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if isRFC5987AttrChar(c) {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hexDigits[c>>4])
+		b.WriteByte(hexDigits[c&0x0f])
+	}
+	return b.String()
+}
+
+// isRFC5987AttrChar 判断字节是否属于 RFC 5987 attr-char，可不编码直接出现。
+func isRFC5987AttrChar(c byte) bool {
+	switch {
+	case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9':
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '&', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
 }
 
 // DownloadFile 直接下载文件内容
@@ -576,30 +678,38 @@ func (s *AliyunService) DeleteFile(ctx context.Context, objectKey string) error 
 	return nil
 }
 
-// ValidCallback 验证回调
+// ValidCallback 校验阿里云 OSS 上传回调签名。
+//
+// 公钥只从阿里云官方地址（gosspublic.alicdn.com）下载并按地址缓存；
+// 请求头 x-oss-pub-key-url 指向其他地址时直接判定无效，不发起任何网络请求。
+// 返回 false 时原因写入日志，不含签名与公钥内容。
 func (s *AliyunService) ValidCallback(ctx context.Context, r *fiber.Ctx) bool {
-	s.log.WithTrace(ctx).Info("验证阿里云回调")
+	log := s.log.WithTrace(ctx)
 
-	// Get PublicKey bytes
-	bytePublicKey, err := getPublicKey(r)
+	pub, err := s.getPublicKey(ctx, r)
 	if err != nil {
+		log.WithErr(err).Warn("OSS回调验签失败：获取公钥失败")
 		return false
 	}
 
-	// Get Authorization bytes : decode from Base64String
 	byteAuthorization, err := getAuthorization(r)
 	if err != nil {
+		log.WithErr(err).Warn("OSS回调验签失败：authorization 无效")
 		return false
 	}
 
-	// Get MD5 bytes from Newly Constructed Authrization String.
 	byteMD5, err := getMD5FromNewAuthString(r)
 	if err != nil {
+		log.WithErr(err).Warn("OSS回调验签失败：构造待签名串失败")
 		return false
 	}
 
-	// VerifySignature and response to client
-	return verifySignature(bytePublicKey, byteMD5, byteAuthorization)
+	if err := verifySignature(pub, byteMD5, byteAuthorization); err != nil {
+		log.WithErr(err).Warn("OSS回调验签失败：签名不匹配")
+		return false
+	}
+	log.Debug("OSS回调验签通过")
+	return true
 }
 
 // UploadFile 上传文件

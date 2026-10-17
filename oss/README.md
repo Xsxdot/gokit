@@ -137,3 +137,28 @@ image/resize,m_lfit,w_800,h_600/quality,q_80/format,webp
 所有图片处理操作都在一个 `image/` 前缀下，用 `/` 分隔不同的操作，每个操作内的参数用 `,` 分隔。
 
 
+
+## 附件下载 URL
+
+```go
+// 交给浏览器的下载地址：始终签公网 endpoint，不受 UseInternalDownload 影响
+url, err := ossService.GetPublicDownloadUrl(ctx, "files/a.pdf", "采购单 2026.pdf", 0, 10*time.Minute)
+
+// 服务内部下载：UseInternalDownload=true 时签内网 endpoint，不可交给外部调用方
+url, err := ossService.GetDownloadUrl(ctx, "files/a.pdf", "采购单 2026.pdf", 0, 10*time.Minute)
+```
+
+- `name` 传原始文件名即可，不要自行编码。服务端生成
+  `attachment; filename="<ASCII 兜底名>"; filename*=UTF-8''<百分号编码>`（RFC 6266 / RFC 5987），
+  中文等非 ASCII 文件名由 `filename*` 正确还原；`name` 为空时不设置 Content-Disposition。
+- endpoint 选择与 `GetPreviewUrl` / `GetPublicPreviewUrl` 一一对应。
+
+## 上传回调验签
+
+`ValidCallback` 校验 OSS 上传回调签名：
+
+- 公钥地址（请求头 `x-oss-pub-key-url`）只接受 `https://gosspublic.alicdn.com/` 或
+  `http://gosspublic.alicdn.com/` 开头的地址，其他地址直接判定无效且不发起网络请求（防伪造与 SSRF）。
+- 公钥下载带 5 秒超时、不跟随重定向，成功解析后按地址缓存；下载失败不缓存。
+- 待签名串为 `url_decode(path)` + 原样 query + `\n` + body，回调地址可带 query。
+- 验签失败原因写入日志（Warn），不含签名与公钥内容。

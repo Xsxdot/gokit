@@ -1,6 +1,7 @@
 package oss
 
 import (
+	"context"
 	"crypto"
 	"crypto/md5"
 	"crypto/rsa"
@@ -9,91 +10,155 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"math/big"
 	"net/http"
-	"net/url"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 )
 
-// getPublicKey : Get PublicKey bytes from Request.URL
-func getPublicKey(r *fiber.Ctx) ([]byte, error) {
-	var bytePublicKey []byte
+// 阿里云 OSS 回调公钥只允许从官方地址下载（见阿里云「上传回调」文档的验签步骤）。
+// 请求头 x-oss-pub-key-url 由调用方控制，不校验来源会让伪造者指向自备公钥签出“合法”回调，
+// 同时构成 SSRF。
+var trustedPubKeyURLPrefixes = []string{
+	"https://gosspublic.alicdn.com/",
+	"http://gosspublic.alicdn.com/",
+}
 
-	// get PublicKey URL
+const (
+	// pubKeyFetchTimeout 限制单次公钥下载耗时，避免回调请求被慢响应拖住。
+	pubKeyFetchTimeout = 5 * time.Second
+	// maxPubKeySize 限制公钥响应体大小；RSA 公钥 PEM 远小于该值。
+	maxPubKeySize = 16 << 10
+)
+
+// errUntrustedPubKeyURL 表示回调公钥地址不在阿里云官方域名下。
+var errUntrustedPubKeyURL = errors.New("untrusted x-oss-pub-key-url")
+
+// newPubKeyHTTPClient 创建下载回调公钥用的 HTTP 客户端：带超时且不跟随重定向，
+// 防止官方地址之外的跳转绕过来源校验。
+func newPubKeyHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: pubKeyFetchTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// isTrustedPubKeyURL 判断公钥地址是否指向阿里云官方公钥域名。
+func isTrustedPubKeyURL(publicKeyURL string) bool {
+	for _, prefix := range trustedPubKeyURLPrefixes {
+		if strings.HasPrefix(publicKeyURL, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// decodePubKeyURL 从请求头 x-oss-pub-key-url（base64）解出公钥地址并校验来源。
+func decodePubKeyURL(r *fiber.Ctx) (string, error) {
 	publicKeyURLBase64 := r.Get("x-oss-pub-key-url")
 	if publicKeyURLBase64 == "" {
-		fmt.Println("GetPublicKey from Request header failed :  No x-oss-pub-key-url field. ")
-		return bytePublicKey, errors.New("no x-oss-pub-key-url field in Request header ")
+		return "", errors.New("no x-oss-pub-key-url field in request header")
 	}
-	publicKeyURL, _ := base64.StdEncoding.DecodeString(publicKeyURLBase64)
-
-	// get PublicKey Content from URL
-	responsePublicKeyURL, err := http.Get(string(publicKeyURL))
+	publicKeyURL, err := base64.StdEncoding.DecodeString(publicKeyURLBase64)
 	if err != nil {
-		fmt.Printf("Get PublicKey Content from URL failed : %s \n", err.Error())
-		return bytePublicKey, err
+		return "", fmt.Errorf("decode x-oss-pub-key-url: %w", err)
 	}
+	if !isTrustedPubKeyURL(string(publicKeyURL)) {
+		return "", errUntrustedPubKeyURL
+	}
+	return string(publicKeyURL), nil
+}
 
-	bytePublicKey, err = ioutil.ReadAll(responsePublicKeyURL.Body)
+// getPublicKey 获取回调验签公钥：先校验来源，再查缓存，未命中才下载并缓存。
+// 只缓存能解析成 RSA 公钥的响应，下载失败或内容异常不污染缓存。
+func (s *AliyunService) getPublicKey(ctx context.Context, r *fiber.Ctx) (*rsa.PublicKey, error) {
+	publicKeyURL, err := decodePubKeyURL(r)
 	if err != nil {
-		fmt.Printf("Read PublicKey Content from URL failed : %s \n", err.Error())
-		return bytePublicKey, err
+		return nil, err
 	}
-	defer responsePublicKeyURL.Body.Close()
+	if cached, ok := s.pubKeyCache.Load(publicKeyURL); ok {
+		return cached.(*rsa.PublicKey), nil
+	}
 
-	return bytePublicKey, nil
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, publicKeyURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build public key request: %w", err)
+	}
+	resp, err := s.pubKeyClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch public key: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch public key: unexpected status %d", resp.StatusCode)
+	}
+	bytePublicKey, err := io.ReadAll(io.LimitReader(resp.Body, maxPubKeySize))
+	if err != nil {
+		return nil, fmt.Errorf("read public key: %w", err)
+	}
+	pub, err := parsePublicKey(bytePublicKey)
+	if err != nil {
+		return nil, err
+	}
+
+	s.pubKeyCache.Store(publicKeyURL, pub)
+	return pub, nil
+}
+
+// parsePublicKey 把 PEM 格式内容解析为 RSA 公钥。
+func parsePublicKey(bytePublicKey []byte) (*rsa.PublicKey, error) {
+	pubBlock, _ := pem.Decode(bytePublicKey)
+	if pubBlock == nil {
+		return nil, errors.New("failed to parse PEM block containing the public key")
+	}
+	pubInterface, err := x509.ParsePKIXPublicKey(pubBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse public key: %w", err)
+	}
+	pub, ok := pubInterface.(*rsa.PublicKey)
+	if !ok {
+		return nil, errors.New("public key is not RSA")
+	}
+	return pub, nil
 }
 
 // getAuthorization : decode from Base64String
 func getAuthorization(r *fiber.Ctx) ([]byte, error) {
-	var byteAuthorization []byte
-
 	strAuthorizationBase64 := r.Get("authorization")
 	if strAuthorizationBase64 == "" {
-		fmt.Println("Failed to get authorization field from request header. ")
-		return byteAuthorization, errors.New("no authorization field in Request header")
+		return nil, errors.New("no authorization field in request header")
 	}
-	byteAuthorization, _ = base64.StdEncoding.DecodeString(strAuthorizationBase64)
-
+	byteAuthorization, err := base64.StdEncoding.DecodeString(strAuthorizationBase64)
+	if err != nil {
+		return nil, fmt.Errorf("decode authorization: %w", err)
+	}
 	return byteAuthorization, nil
 }
 
-// getMD5FromNewAuthString : Get MD5 bytes from Newly Constructed Authrization String.
+// getMD5FromNewAuthString 按阿里云回调验签规则构造待签名串并取 MD5：
+// url_decode(path) + ("?" + 原始 query，若有) + "\n" + body。
+// query 必须保持请求中的原样，不能重新排序或编码，否则与 OSS 的签名原文不一致。
 func getMD5FromNewAuthString(r *fiber.Ctx) ([]byte, error) {
-	var byteMD5 []byte
-
-	// Construct the New Auth String from URI+Query+Body
-	bodyContent := r.Body()
-
-	strCallbackBody := string(bodyContent)
-	strURLPathDecode, errUnescape := unescapePath(r.OriginalURL(), encodePathSegment)
-	if errUnescape != nil {
-		fmt.Printf("url.PathUnescape failed : URL.Path=%s,  \n", r.OriginalURL())
-		return byteMD5, errUnescape
+	rawPath, rawQuery, _ := strings.Cut(r.OriginalURL(), "?")
+	strURLPathDecode, err := unescapePath(rawPath, encodePathSegment)
+	if err != nil {
+		return nil, fmt.Errorf("unescape callback path: %w", err)
 	}
 
-	// Generate New Auth String prepare for MD5
-	query := make(url.Values)
-	r.Request().URI().QueryArgs().VisitAll(func(key, value []byte) {
-		query.Add(string(key), string(value))
-	})
-	rawQuery := query.Encode()
-	strAuth := ""
-	if rawQuery == "" {
-		strAuth = fmt.Sprintf("%s\n%s", strURLPathDecode, strCallbackBody)
-	} else {
-		strAuth = fmt.Sprintf("%s?%s\n%s", strURLPathDecode, rawQuery, strCallbackBody)
+	strCallbackBody := string(r.Body())
+	strAuth := strURLPathDecode + "\n" + strCallbackBody
+	if rawQuery != "" {
+		strAuth = strURLPathDecode + "?" + rawQuery + "\n" + strCallbackBody
 	}
 
-	// Generate MD5 from the New Auth String
-	md5Ctx := md5.New()
-	md5Ctx.Write([]byte(strAuth))
-	byteMD5 = md5Ctx.Sum(nil)
-
-	return byteMD5, nil
+	byteMD5 := md5.Sum([]byte(strAuth))
+	return byteMD5[:], nil
 }
 
 // 自定义RSA PKCS1v15签名验证，避开Go的密钥长度检查
@@ -179,35 +244,10 @@ func padLeftWithZeros(b []byte, size int) []byte {
 	return padded
 }
 
-// verifySignature
-func verifySignature(bytePublicKey []byte, byteMd5 []byte, authorization []byte) bool {
-	pubBlock, _ := pem.Decode(bytePublicKey)
-	if pubBlock == nil {
-		fmt.Printf("Failed to parse PEM block containing the public key")
-		return false
-	}
-	pubInterface, err := x509.ParsePKIXPublicKey(pubBlock.Bytes)
-	if (pubInterface == nil) || (err != nil) {
-		fmt.Printf("x509.ParsePKIXPublicKey(publicKey) failed : %s \n", err.Error())
-		return false
-	}
-	pub := pubInterface.(*rsa.PublicKey)
-
-	//// 使用自定义验证函数代替标准库函数
-	err = customVerifyPKCS1v15(pub, crypto.MD5, byteMd5, authorization)
-	if err != nil {
-		fmt.Printf("Custom Signature Verification is Failed : %s \n", err.Error())
-		return false
-	}
-
-	//errorVerifyPKCS1v15 := rsa.VerifyPKCS1v15(pub, crypto.MD5, byteMd5, authorization)
-	//if errorVerifyPKCS1v15 != nil {
-	//	fmt.Printf("Signature Verification is Failed : %s \n", errorVerifyPKCS1v15.Error())
-	//	return false
-	//}
-
-	fmt.Printf("Signature Verification is Successful. \n")
-	return true
+// verifySignature 用阿里云回调公钥校验 authorization 是否为 MD5 摘要的 PKCS1v15 签名。
+func verifySignature(pub *rsa.PublicKey, byteMd5 []byte, authorization []byte) error {
+	// 使用自定义验证函数代替标准库函数，避开 Go 的密钥长度检查
+	return customVerifyPKCS1v15(pub, crypto.MD5, byteMd5, authorization)
 }
 
 // EscapeError Escape Error
