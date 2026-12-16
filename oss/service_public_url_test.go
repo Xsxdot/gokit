@@ -185,3 +185,40 @@ func TestAliyunServiceGetPublicPreviewUrlRedactsPresignFailure(t *testing.T) {
 		t.Fatalf("logs leaked credentials:\n%s", logs)
 	}
 }
+
+func TestAliyunServicePublicPresignIsQuietAtInfoLevel(t *testing.T) {
+	log := logger.GetLogger().Logger
+	oldLevel, oldHooks := log.GetLevel(), log.ReplaceHooks(make(logrus.LevelHooks))
+	hook := &publicPresignLogHook{}
+	log.AddHook(hook)
+	log.SetLevel(logrus.InfoLevel)
+	t.Cleanup(func() { log.SetLevel(oldLevel); log.ReplaceHooks(oldHooks) })
+
+	service, err := NewAliyunService(&config.OssConfig{
+		AccessKeyID:     "test-access-key",
+		AccessKeySecret: "test-access-secret",
+		Bucket:          "media-bucket",
+		Region:          "cn-hangzhou",
+	})
+	if err != nil {
+		t.Fatalf("NewAliyunService() error = %v", err)
+	}
+	if _, err := service.GetPublicPreviewUrl(context.Background(), "outputs/example.png", nil, time.Hour); err != nil {
+		t.Fatalf("GetPublicPreviewUrl() error = %v", err)
+	}
+	if logs := hook.joinedEntries(); logs != "" {
+		t.Fatalf("successful presign must not log at info level:\n%s", logs)
+	}
+
+	failingClient := oss.NewClient(oss.LoadDefaultConfig().
+		WithRegion("cn-hangzhou").
+		WithCredentialsProvider(credentials.CredentialsProviderFunc(func(context.Context) (credentials.Credentials, error) {
+			return credentials.Credentials{}, errors.New("credential failure")
+		})))
+	if _, err := service.getPreviewURL(context.Background(), "outputs/example.png", nil, time.Hour, failingClient, "public"); err == nil {
+		t.Fatal("getPreviewURL() error = nil, want presign failure")
+	}
+	if logs := hook.joinedEntries(); !strings.Contains(logs, "reason=presign_failed") {
+		t.Fatalf("failed presign must still be logged, got:\n%s", logs)
+	}
+}

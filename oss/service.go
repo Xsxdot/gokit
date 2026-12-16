@@ -326,14 +326,14 @@ func (s *AliyunService) GetPublicPreviewUrl(ctx context.Context, objectKey strin
 	operationLog := s.log.WithTrace(ctx).
 		WithField("object_key_hash", objectKeyHash).
 		WithField("expire_seconds", expireSeconds(expire))
-	operationLog.Info("开始生成公网OSS预签名URL")
+	operationLog.Debug("开始生成公网OSS预签名URL")
 
 	publicURL, err := s.getPreviewURL(ctx, objectKey, opts, expire, s.publicPresignClient(objectKey), "public")
 	if err != nil {
 		return "", err
 	}
 
-	operationLog.Info("成功生成公网OSS预签名URL")
+	operationLog.Debug("成功生成公网OSS预签名URL")
 	return publicURL, nil
 }
 
